@@ -684,15 +684,18 @@ end
 -- 2) The marker is a UMG widget (an Image, drawn as a hollow box when the brush
 --    allows it) placed over the Spyro each frame. The HUD route doesn't work:
 --    GameHud_C has no ReceiveDrawHUD, so the engine never runs that event, and
---    Shipping builds have no debug drawing. UUserWidget itself is abstract, so
---    the host is the first native UserWidget subclass the game will create;
---    its widget tree root is replaced with our Image before it is shown.
+--    Shipping builds have no debug drawing. Hosting is described at
+--    "Marker widgets" below.
+-- Invisible trigger zones and volumes also block Visibility traces (first
+-- test: every hit was TriggerCapsule2_6), so those are skipped and remembered.
 local outline = {
     timer = 0.0,
     hidden = {},          -- [pawn name] = true while hidden
     streak = {},          -- [pawn name] = consecutive checks that disagree with `hidden`
     anyHiddenSince = nil, -- os.clock() when a Spyro first became hidden
     noIgnore = false,     -- the ignore-actors list failed once: trace without it
+    skip = {},            -- [actor name] = invisible blocker to ignore from now on
+    skipLogs = 0,
     hitLogs = 0,
     logs = 0,
     errLogged = false, drawErrLogged = false,
@@ -705,31 +708,82 @@ local function kismetSystem()
     return nil
 end
 
--- Log what a blocked trace hit (first few only), to tune false positives.
-local function logHit(label, outHit)
-    if outline.hitLogs >= 8 then return end
-    outline.hitLogs = outline.hitLogs + 1
-    local desc = "?"
-    pcall(function()
-        if type(outHit) ~= "table" then desc = "out param is " .. type(outHit); return end
-        local keys = {}
-        for k, _ in pairs(outHit) do table.insert(keys, tostring(k)) end
-        desc = "keys [" .. table.concat(keys, ",") .. "]"
-        local a = outHit.Actor
-        if a ~= nil then
-            if type(a) == "userdata" and a.Get then a = a:Get() end
-            if valid(a) then desc = desc .. " actor " .. a:GetFullName() end
-        end
-        local c = outHit.Component
-        if c ~= nil then
-            if type(c) == "userdata" and c.Get then c = c:Get() end
-            if valid(c) then desc = desc .. " component " .. shortName(c) end
-        end
+-- Unwrap a hit-result field: weak object pointers come back with :Get().
+local function hitObject(v)
+    if v == nil then return nil end
+    local ok, o = pcall(function()
+        if type(v) == "userdata" and v.Get then return v:Get() end
+        return v
     end)
-    log("Outline: %s view blocked by: %s", label, desc)
+    if ok and valid(o) then return o end
+    return nil
 end
 
--- True if the line from `from` to just short of `pawn` (raised by zOff) hits something.
+local function className(o)
+    local ok, n = pcall(function() return o:GetClass():GetFName():ToString() end)
+    if ok then return n end
+    return "?"
+end
+
+-- Invisible things that block Visibility traces but aren't walls:
+-- trigger zones, volumes, plain collision shapes, hidden components.
+local NON_VISUAL_ACTOR = { "Trigger", "Volume", "Blocking", "Camera", "Kill", "Spline" }
+local NON_VISUAL_COMPONENT = {
+    BoxComponent = true, SphereComponent = true, CapsuleComponent = true,
+    BrushComponent = true, ShapeComponent = true,
+}
+local function nonVisualHit(actor, comp)
+    if actor then
+        local an = className(actor)
+        for _, word in ipairs(NON_VISUAL_ACTOR) do
+            if an:find(word) then return true, an end
+        end
+    end
+    if comp then
+        local cn = className(comp)
+        if NON_VISUAL_COMPONENT[cn] then return true, cn end
+        local okh, hiddenInGame = pcall(function() return comp.bHiddenInGame end)
+        if okh and hiddenInGame == true then return true, cn .. " (hidden)" end
+        local okv, vis = pcall(function() return comp:IsVisible() end)
+        if okv and vis == false then return true, cn .. " (invisible)" end
+    end
+    return false, nil
+end
+
+-- Log what a blocked trace hit (first few only), to tune false positives.
+local function logHit(label, actor, comp)
+    if outline.hitLogs >= 8 then return end
+    outline.hitLogs = outline.hitLogs + 1
+    log("Outline: %s view blocked by %s (%s), component %s (%s)", label,
+        actor and shortName(actor) or "?", actor and className(actor) or "?",
+        comp and shortName(comp) or "?", comp and className(comp) or "?")
+end
+
+-- Ignore list for a trace: both Spyros plus invisible blockers seen before.
+local function ignoreList(pawn, other)
+    local list = { pawn }
+    if valid(other) then table.insert(list, other) end
+    for key, a in pairs(outline.skip) do
+        if valid(a) then table.insert(list, a) else outline.skip[key] = nil end
+    end
+    return list
+end
+
+local function rememberSkip(actor, why)
+    local key = shortName(actor)
+    if outline.skip[key] then return end
+    local n = 0
+    for _ in pairs(outline.skip) do n = n + 1 end
+    if n >= 48 then return end
+    outline.skip[key] = actor
+    if outline.skipLogs < 10 then
+        outline.skipLogs = outline.skipLogs + 1
+        log("Outline: ignoring %s (%s): not a wall", key, tostring(why))
+    end
+end
+
+-- True if a real (visible) wall is between `from` and just short of `pawn`
+-- (raised by zOff). Invisible triggers/volumes are skipped and remembered.
 local function traceBlocked(ksl, from, pawn, other, zOff, label)
     local loc = pawn:K2_GetActorLocation()
     local stop = 60.0
@@ -741,23 +795,30 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
     if len <= stop + 1.0 then return false end
     local k = (len - stop) / len
     local to = { X = from.X + dx * k, Y = from.Y + dy * k, Z = from.Z + dz * k }
-    local ignore = {}
-    if not outline.noIgnore then
-        ignore = { pawn }
-        if valid(other) then table.insert(ignore, other) end
+
+    local ignore = outline.noIgnore and {} or ignoreList(pawn, other)
+    for _ = 1, 4 do
+        local outHit = {}
+        local ok, hit = pcall(function()
+            return ksl:LineTraceSingle(pawn, from, to, 0, false, ignore, 0, outHit, true, NO_COLOR, NO_COLOR, 0.0)
+        end)
+        if not ok and not outline.noIgnore then
+            outline.noIgnore = true
+            log("Outline: trace with an ignore list failed (%s); tracing without it", tostring(hit))
+            return traceBlocked(ksl, from, pawn, other, zOff, label)
+        end
+        if not ok then error(hit) end
+        if hit ~= true then return false end
+        local actor, comp = hitObject(outHit.Actor), hitObject(outHit.Component)
+        local skip, why = nonVisualHit(actor, comp)
+        if not skip or outline.noIgnore or not actor then
+            if zOff > 0 then logHit(label, actor, comp) end
+            return true
+        end
+        rememberSkip(actor, why)
+        table.insert(ignore, actor)
     end
-    local outHit = {}
-    local ok, hit = pcall(function()
-        return ksl:LineTraceSingle(pawn, from, to, 0, false, ignore, 0, outHit, true, NO_COLOR, NO_COLOR, 0.0)
-    end)
-    if not ok and not outline.noIgnore then
-        outline.noIgnore = true
-        log("Outline: trace with an ignore list failed (%s); tracing without it", tostring(hit))
-        return traceBlocked(ksl, from, pawn, other, zOff, label)
-    end
-    if not ok then error(hit) end
-    if hit == true and zOff > 0 then logHit(label, outHit) end
-    return hit == true
+    return false -- only invisible things in the way
 end
 
 local function updateHidden(label, pawn, isHidden)
@@ -822,57 +883,39 @@ end
 ------------------------------------------------------------------------------
 -- Marker widgets
 ------------------------------------------------------------------------------
+-- Host: a new instance of a widget class the game already uses
+-- (UI_GenericFullScreenContainer_C). Before it is shown, its widget tree root
+-- is replaced by our own CanvasPanel holding one Image per player, so none of
+-- the game's own layout is drawn. Positions are set through the canvas slots.
 local marker = {
     tried = false, ok = false,
-    hostClass = nil,
-    items = {},   -- { P1 = { widget, image, shown }, P2 = ... }
+    widget = nil, canvas = nil,
+    items = {},   -- { P1 = { image, slot, shown }, P2 = ... }
+    wll = nil,
 }
+local HOST_CLASSES = { "UI_GenericFullScreenContainer_C" }
 
-local function isUserWidgetClass(cls)
-    local s = cls
-    for _ = 1, 16 do
-        if not valid(s) then return false end
-        local okn, n = pcall(function() return s:GetFullName() end)
-        if okn and n == "Class /Script/UMG.UserWidget" then return true end
-        local oks, sup = pcall(function() return s:GetSuperStruct() end)
-        if not oks then return false end
-        s = sup
-    end
-    return false
-end
-
--- Native (C++) UserWidget subclasses, game modules first.
-local function nativeWidgetClasses()
-    local list = {}
-    local all = FindAllOf("Class") or {}
-    for _, c in ipairs(all) do
-        if valid(c) then
-            local okn, full = pcall(function() return c:GetFullName() end)
-            if okn and full ~= "Class /Script/UMG.UserWidget" and isUserWidgetClass(c) then
-                table.insert(list, { cls = c, name = full })
+local function findHostClass()
+    for _, name in ipairs(HOST_CLASSES) do
+        local objs = FindAllOf(name)
+        if objs then
+            for _, o in ipairs(objs) do
+                if valid(o) then
+                    local cls = o:GetClass()
+                    if valid(cls) then return cls end
+                end
             end
         end
     end
-    table.sort(list, function(a, b)
-        local ga = (a.name:find("/Script/Falcon") or a.name:find("/Script/Phasmid")) and 0 or 1
-        local gb = (b.name:find("/Script/Falcon") or b.name:find("/Script/Phasmid")) and 0 or 1
-        if ga ~= gb then return ga < gb end
-        return a.name < b.name
-    end)
-    return list
+    return nil
 end
 
-local function makeMarker(wbl, imageCls, pc1, color)
-    local widget = wbl:Create(pc1, marker.hostClass, pc1)
-    if not valid(widget) then return nil, "Create returned nothing" end
-    local tree = widget.WidgetTree
-    if not valid(tree) then return nil, "no widget tree" end
+local function makeImage(tree, imageCls, color, label)
     local img = StaticConstructObject(imageCls, tree)
-    if not valid(img) then return nil, "couldn't make an Image" end
-    tree.RootWidget = img
+    if not valid(img) then return nil end
     pcall(function() img:SetColorAndOpacity(color) end)
     -- Hollow box: draw only the brush edges. If the brush can't be edited,
-    -- the marker is a solid, see-through box instead.
+    -- use a see-through solid box instead.
     local okb, errb = pcall(function()
         img.Brush.DrawAs = 2 -- Border
         img.Brush.Margin = { Left = 0.18, Top = 0.18, Right = 0.18, Bottom = 0.18 }
@@ -880,63 +923,72 @@ local function makeMarker(wbl, imageCls, pc1, color)
         if now ~= 2 then error("DrawAs reads back as " .. tostring(now)) end
     end)
     if not okb then
-        log("Outline: couldn't make the marker hollow (%s); using a see-through box", tostring(errb))
+        log("Outline: %s marker can't be hollow (%s); using a see-through box", label, tostring(errb))
         pcall(function() img:SetColorAndOpacity({ R = color.R, G = color.G, B = color.B, A = 0.45 }) end)
     end
-    widget:AddToViewport(50)
-    pcall(function() widget:SetAlignmentInViewport({ X = 0.5, Y = 0.5 }) end)
-    widget:SetVisibility(2) -- Hidden until needed
-    return { widget = widget, image = img, shown = false }
+    return img
 end
 
 local function setupMarkers()
     if marker.tried then return end
-    marker.tried = true
     local pc1 = state.pc1
-    if not valid(pc1) then marker.tried = false; return end
+    if not valid(pc1) then return end
+    marker.tried = true
     local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
     local imageCls = StaticFindObject("/Script/UMG.Image")
-    if not valid(wbl) or not valid(imageCls) then
-        log("Outline: UMG not found (WidgetBlueprintLibrary %s, Image %s)", tostring(valid(wbl)), tostring(valid(imageCls)))
+    local canvasCls = StaticFindObject("/Script/UMG.CanvasPanel")
+    if not valid(wbl) or not valid(imageCls) or not valid(canvasCls) then
+        log("Outline: UMG classes not found")
         return
     end
-    local candidates = nativeWidgetClasses()
-    local names = {}
-    for i, c in ipairs(candidates) do
-        if i > 25 then break end
-        table.insert(names, (c.name:gsub("^Class ", "")))
-    end
-    log("Outline: %d native widget classes: %s", #candidates, table.concat(names, ", "))
-    for i, c in ipairs(candidates) do
-        if i > 12 then break end
-        local okc, w = pcall(function() return wbl:Create(pc1, c.cls, pc1) end)
-        if okc and valid(w) and valid(w.WidgetTree) then
-            marker.hostClass = c.cls
-            pcall(function() w:RemoveFromParent() end)
-            log("Outline: marker host class %s", c.name)
-            break
-        end
-    end
-    if not marker.hostClass then
-        log("Outline: no widget class could host the marker (wall checks still run)")
+    local hostCls = findHostClass()
+    if not hostCls then
+        log("Outline: no host widget class found (%s)", table.concat(HOST_CLASSES, ", "))
         return
     end
+    local widget = wbl:Create(pc1, hostCls, pc1)
+    if not valid(widget) then log("Outline: couldn't create %s", hostCls:GetFullName()); return end
+    local tree = widget.WidgetTree
+    if not valid(tree) then log("Outline: host has no widget tree"); return end
+    local canvas = StaticConstructObject(canvasCls, tree)
+    if not valid(canvas) then log("Outline: couldn't make a CanvasPanel"); return end
+    tree.RootWidget = canvas
+
     for _, e in ipairs({ { "P1", OUTLINE.P1_COLOR }, { "P2", OUTLINE.P2_COLOR } }) do
-        local okm, item, why = pcall(makeMarker, wbl, imageCls, pc1, e[2])
-        if okm and item then
-            marker.items[e[1]] = item
+        local img = makeImage(tree, imageCls, e[2], e[1])
+        if valid(img) then
+            local slot = canvas:AddChildToCanvas(img)
+            if valid(slot) then
+                pcall(function() slot:SetAutoSize(false) end)
+                pcall(function() slot:SetAlignment({ X = 0.5, Y = 0.5 }) end)
+                img:SetVisibility(2) -- Hidden until needed
+                marker.items[e[1]] = { image = img, slot = slot, shown = false }
+            else
+                log("Outline: %s marker has no canvas slot", e[1])
+            end
         else
-            log("Outline: %s marker failed: %s", e[1], tostring(okm and why or item))
+            log("Outline: couldn't make the %s marker image", e[1])
         end
     end
-    marker.ok = marker.items.P1 ~= nil or marker.items.P2 ~= nil
-    if marker.ok then log("Outline: markers ready") end
+    if marker.items.P1 == nil and marker.items.P2 == nil then return end
+
+    widget:AddToViewport(50)
+    widget:SetVisibility(3) -- HitTestInvisible: never takes mouse clicks
+    marker.widget, marker.canvas = widget, canvas
+    marker.ok = true
+    -- The host is a menu container class: make sure creating it didn't hand
+    -- input to the UI (only during play, never while a menu is open).
+    pcall(function()
+        local gs = gameplayStatics()
+        if gs and not gs:IsGamePaused(pc1) then wbl:SetInputMode_GameOnly(pc1) end
+    end)
+    log("Outline: markers ready (host %s)", shortName(widget))
 end
 
 local function showItem(item, show)
     if item.shown == show then return end
     item.shown = show
-    item.widget:SetVisibility(show and 3 or 2) -- HitTestInvisible / Hidden
+    item.image:SetVisibility(show and 3 or 2) -- HitTestInvisible / Hidden
 end
 
 -- Screen position and size (pixels) of a Spyro, from the camera's view.
@@ -966,8 +1018,10 @@ end
 local function markerFrame()
     if not marker.ok then return end
     local pc1 = state.pc1
-    if not OUTLINE.ON or not state.enabled or not valid(pc1) then
-        for _, item in pairs(marker.items) do showItem(item, false) end
+    if not OUTLINE.ON or not state.enabled or not valid(pc1) or not valid(marker.widget) then
+        for _, item in pairs(marker.items) do
+            if valid(item.image) then showItem(item, false) end
+        end
         return
     end
     local cmgr = pc1.PlayerCameraManager
@@ -977,16 +1031,19 @@ local function markerFrame()
     local vs = wll:GetViewportSize(pc1)
     local vw, vh = vs.X, vs.Y
     if not vw or vw <= 0 then return end
+    local scale = wll:GetViewportScale(pc1)
+    if type(scale) ~= "number" or scale <= 0 then scale = 1.0 end
     local cloc, crot, fov = cmgr:GetCameraLocation(), cmgr:GetCameraRotation(), cmgr:GetFOVAngle()
     for label, pawn in pairs({ P1 = state.lastP1Pawn, P2 = state.pawn2 }) do
         local item = marker.items[label]
-        if item then
+        if item and valid(item.image) and valid(item.slot) then
             local show = false
             if valid(pawn) and outline.hidden[shortName(pawn)] then
                 local sx, sy, size = projectPawn(pawn, cloc, crot, fov, vw, vh)
                 if sx then
-                    item.widget:SetPositionInViewport({ X = sx, Y = sy }, true)
-                    item.widget:SetDesiredSizeInViewport({ X = size * 1.25, Y = size })
+                    -- Canvas units are DPI-scaled: pixels / viewport scale.
+                    item.slot:SetPosition({ X = sx / scale, Y = sy / scale })
+                    item.slot:SetSize({ X = size * 1.25 / scale, Y = size / scale })
                     show = true
                 end
             end
