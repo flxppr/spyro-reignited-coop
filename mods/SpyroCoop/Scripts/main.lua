@@ -87,7 +87,8 @@ local CAM = {
     -- Reveal: while a Spyro is hidden behind something, the camera tilts to
     -- look from higher up (only when nobody is turning it).
     REVEAL = true,
-    REVEAL_AFTER = 0.6,      -- seconds hidden before tilting
+    REVEAL_AFTER = 0.6,      -- seconds hidden (from the normal camera spot) before tilting
+    REVEAL_RELEASE = 1.5,    -- seconds clear (from the normal camera spot) before tilting back
     REVEAL_PITCH = -50.0,
 }
 
@@ -98,6 +99,9 @@ local OUTLINE = {
     CHECK_EVERY = 0.1,     -- seconds between wall checks
     P1_COLOR = { R = 0.75, G = 0.45, B = 1.0, A = 1.0 },  -- purple
     P2_COLOR = { R = 1.0, G = 0.75, B = 0.15, A = 1.0 },  -- gold
+    SHOW_AFTER = 0.3,      -- seconds hidden before the marker appears
+    HIDE_AFTER = 0.7,      -- seconds visible before it goes away
+    FADE_SPEED = 8.0,      -- fade in/out speed (higher = quicker)
 }
 
 local TAG = "[SpyroCoop] "
@@ -473,7 +477,7 @@ local function ensureCamera(pawn1)
     end
 end
 
-local hiddenFor -- defined with the outline code below; used by camTick
+local revealWanted -- defined with the outline code below; used by camTick
 
 -- Auto-follow turn rate (deg/s): turn toward the side the Spyros are running to.
 -- Sideways running turns the camera; running toward it only turns it a little,
@@ -530,7 +534,7 @@ local function camTick(dt)
         if has2 then table.insert(pawns, p2) end
         cam.yaw = (cam.yaw + autoFollowTurn(pawns) * dt) % 360.0
         local wantPitch = CAM.PITCH
-        if CAM.REVEAL and hiddenFor() > CAM.REVEAL_AFTER then wantPitch = CAM.REVEAL_PITCH end
+        if CAM.REVEAL and revealWanted() then wantPitch = CAM.REVEAL_PITCH end
         cam.pitch = lerp(cam.pitch, wantPitch, 1.0 - math.exp(-CAM.AUTO_PITCH_RETURN * dt))
     end
 
@@ -692,7 +696,7 @@ local outline = {
     timer = 0.0,
     hidden = {},          -- [pawn name] = true while hidden
     streak = {},          -- [pawn name] = consecutive checks that disagree with `hidden`
-    anyHiddenSince = nil, -- os.clock() when a Spyro first became hidden
+    homeHiddenSince = nil, homeClearSince = nil, revealing = false, -- camera tilt state
     noIgnore = false,     -- the ignore-actors list failed once: trace without it
     skip = {},            -- [actor name] = invisible blocker to ignore from now on
     skipLogs = 0,
@@ -731,6 +735,8 @@ local NON_VISUAL_ACTOR = { "Trigger", "Volume", "Blocking", "Camera", "Kill", "S
 local NON_VISUAL_COMPONENT = {
     BoxComponent = true, SphereComponent = true, CapsuleComponent = true,
     BrushComponent = true, ShapeComponent = true,
+    WidgetComponent = true, TextRenderComponent = true, BillboardComponent = true,
+    ParticleSystemComponent = true,
 }
 local function nonVisualHit(actor, comp)
     if actor then
@@ -829,7 +835,9 @@ local function updateHidden(label, pawn, isHidden)
         return
     end
     outline.streak[key] = (outline.streak[key] or 0) + 1
-    if outline.streak[key] < 2 then return end
+    -- Slow to appear, slower to go away: no blinking at wall edges.
+    local need = isHidden and OUTLINE.SHOW_AFTER or OUTLINE.HIDE_AFTER
+    if outline.streak[key] * OUTLINE.CHECK_EVERY < need then return end
     outline.streak[key] = 0
     outline.hidden[key] = isHidden or nil
     if outline.logs < 12 then
@@ -867,17 +875,45 @@ local function outlineTick(dt)
     for k, _ in pairs(outline.hidden) do
         if not live[k] then outline.hidden[k] = nil end
     end
-    if next(outline.hidden) ~= nil then
-        outline.anyHiddenSince = outline.anyHiddenSince or os.clock()
+
+    -- Camera tilt: decide from where the camera would be at its normal pitch,
+    -- not where it is now. Deciding from the tilted spot made a loop: tilt up,
+    -- Spyro visible, tilt back, hidden again (seen as the marker blinking).
+    if CAM.REVEAL and cam.on and cam.tgt then
+        local pr, yr = math.rad(CAM.PITCH), math.rad(cam.yaw)
+        local home = {
+            X = cam.tgt.X - math.cos(pr) * math.cos(yr) * cam.dist,
+            Y = cam.tgt.Y - math.cos(pr) * math.sin(yr) * cam.dist,
+            Z = cam.tgt.Z - math.sin(pr) * cam.dist,
+        }
+        local any = false
+        for _, e in ipairs(list) do
+            if traceBlocked(ksl, home, e[2], e[3], 0.0, e[1]) and traceBlocked(ksl, home, e[2], e[3], 45.0, e[1]) then
+                any = true
+            end
+        end
+        local now = os.clock()
+        if any then
+            outline.homeHiddenSince = outline.homeHiddenSince or now
+            outline.homeClearSince = nil
+        else
+            outline.homeClearSince = outline.homeClearSince or now
+            outline.homeHiddenSince = nil
+        end
     else
-        outline.anyHiddenSince = nil
+        outline.homeHiddenSince, outline.homeClearSince, outline.revealing = nil, nil, false
     end
 end
 
--- How long (s) at least one Spyro has been hidden; 0 if none is.
-hiddenFor = function()
-    if not outline.anyHiddenSince then return 0.0 end
-    return os.clock() - outline.anyHiddenSince
+-- Whether the camera should be tilted up to see a hidden Spyro.
+revealWanted = function()
+    local now = os.clock()
+    if outline.homeHiddenSince and now - outline.homeHiddenSince > CAM.REVEAL_AFTER then
+        outline.revealing = true
+    elseif outline.homeClearSince and now - outline.homeClearSince > CAM.REVEAL_RELEASE then
+        outline.revealing = false
+    end
+    return outline.revealing == true
 end
 
 ------------------------------------------------------------------------------
@@ -962,7 +998,7 @@ local function setupMarkers()
                 pcall(function() slot:SetAutoSize(false) end)
                 pcall(function() slot:SetAlignment({ X = 0.5, Y = 0.5 }) end)
                 img:SetVisibility(2) -- Hidden until needed
-                marker.items[e[1]] = { image = img, slot = slot, shown = false }
+                marker.items[e[1]] = { image = img, slot = slot, alpha = 0.0, visible = false }
             else
                 log("Outline: %s marker has no canvas slot", e[1])
             end
@@ -985,10 +1021,25 @@ local function setupMarkers()
     log("Outline: markers ready (host %s)", shortName(widget))
 end
 
-local function showItem(item, show)
-    if item.shown == show then return end
-    item.shown = show
-    item.image:SetVisibility(show and 3 or 2) -- HitTestInvisible / Hidden
+-- Fade a marker toward shown/hidden (no hard on/off).
+local function showItem(item, show, dt)
+    local target = show and 1.0 or 0.0
+    local a = item.alpha or 0.0
+    if dt then
+        a = a + (target - a) * (1.0 - math.exp(-OUTLINE.FADE_SPEED * dt))
+        if math.abs(a - target) < 0.02 then a = target end
+    else
+        a = target
+    end
+    local visible = a > 0.0
+    if item.visible ~= visible then
+        item.visible = visible
+        item.image:SetVisibility(visible and 3 or 2) -- HitTestInvisible / Hidden
+    end
+    if item.alpha == nil or math.abs(a - item.alpha) > 0.01 or a == target then
+        if item.alpha ~= a then item.image:SetRenderOpacity(a) end
+        item.alpha = a
+    end
 end
 
 -- Screen position and size (pixels) of a Spyro, from the camera's view.
@@ -1015,7 +1066,7 @@ local function projectPawn(pawn, cloc, crot, fov, vw, vh)
     return sx, syy, size
 end
 
-local function markerFrame()
+local function markerFrame(dt)
     if not marker.ok then return end
     local pc1 = state.pc1
     if not OUTLINE.ON or not state.enabled or not valid(pc1) or not valid(marker.widget) then
@@ -1038,18 +1089,39 @@ local function markerFrame()
         local item = marker.items[label]
         if item and valid(item.image) and valid(item.slot) then
             local show = false
-            if valid(pawn) and outline.hidden[shortName(pawn)] then
+            local hidden = valid(pawn) and outline.hidden[shortName(pawn)] == true
+            -- Keep following the Spyro while the marker fades out too.
+            if valid(pawn) and (hidden or (item.alpha or 0) > 0) then
                 local sx, sy, size = projectPawn(pawn, cloc, crot, fov, vw, vh)
                 if sx then
                     -- Canvas units are DPI-scaled: pixels / viewport scale.
                     item.slot:SetPosition({ X = sx / scale, Y = sy / scale })
                     item.slot:SetSize({ X = size * 1.25 / scale, Y = size / scale })
-                    show = true
+                    show = hidden
                 end
             end
-            showItem(item, show)
+            showItem(item, show, dt)
         end
     end
+end
+
+-- One-time scan of loaded materials for anything that could draw a real
+-- Spyro-shaped outline: post-process materials, or translucent ones that
+-- ignore depth (draw through walls). Logged only; nothing is changed.
+local function scanMaterials()
+    local mats = FindAllOf("Material") or {}
+    local post, noDepth = {}, {}
+    for _, m in ipairs(mats) do
+        if valid(m) then
+            local okd, domain = pcall(function() return m.MaterialDomain end)
+            local okz, nodepth = pcall(function() return m.bDisableDepthTest end)
+            if okd and domain == 2 and #post < 25 then table.insert(post, m:GetFullName()) end
+            if okz and nodepth == true and #noDepth < 25 then table.insert(noDepth, m:GetFullName()) end
+        end
+    end
+    log("Outline: scanned %d materials", #mats)
+    log("Outline:   post-process materials (%d): %s", #post, table.concat(post, " | "))
+    log("Outline:   draw-through-walls materials (%d): %s", #noDepth, table.concat(noDepth, " | "))
 end
 
 -- From maintain(): build the markers once both Spyros exist.
@@ -1058,6 +1130,8 @@ local function outlineMaintain(pawn1)
     if not marker.tried then
         local ok, err = pcall(setupMarkers)
         if not ok then log("Outline setup error: %s", tostring(err)) end
+        local oks, errs = pcall(scanMaterials)
+        if not oks then log("Outline material scan error: %s", tostring(errs)) end
     end
 end
 
@@ -1075,7 +1149,7 @@ local function onFrame(dt)
         outline.errLogged = true
         log("outline error: %s", tostring(erro))
     end
-    local okd, errd = pcall(markerFrame)
+    local okd, errd = pcall(markerFrame, dt)
     if not okd and not outline.drawErrLogged then
         outline.drawErrLogged = true
         log("marker error: %s", tostring(errd))
