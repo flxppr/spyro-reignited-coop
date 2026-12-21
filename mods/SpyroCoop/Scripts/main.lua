@@ -917,6 +917,144 @@ revealWanted = function()
 end
 
 ------------------------------------------------------------------------------
+-- Silhouette: Spyro-shaped outline through walls
+------------------------------------------------------------------------------
+-- The game ships a VFX material that ignores depth, so it draws over walls:
+-- M_VFX_Std_RoT (found by the material scan, 2026-12-21). While a Spyro is
+-- hidden, its mesh materials are swapped for a tinted instance of it, so the
+-- Spyro shows through the wall in its own shape; they're put back as soon as
+-- it's visible. Used only if the material is allowed on skeletal meshes
+-- (otherwise the engine draws its default grid material); else the box is used.
+local SIL_MATERIAL = "/VFX_Spryo/Shared/Materials/M_VFX_Std_RoT.M_VFX_Std_RoT"
+local SIL_COLOR_PARAMS = { "Color", "BaseColor", "Tint", "TintColor", "EmissiveColor", "Emissive", "Colour" }
+local sil = {
+    checked = false, ok = false, parent = nil,
+    mids = {},   -- [label] = tinted material instance
+    on = {},     -- [label] = { pawn, mesh, saved = {[slot] = material}, n }
+    errLogged = false,
+}
+
+local function checkSilhouette()
+    if sil.checked then return sil.ok end
+    sil.checked = true
+    local m = StaticFindObject(SIL_MATERIAL)
+    if not valid(m) then
+        log("Silhouette: %s isn't loaded; using the box marker", SIL_MATERIAL)
+        return false
+    end
+    local function prop(n)
+        local ok, v = pcall(function() return m[n] end)
+        if ok then return v end
+        return nil
+    end
+    local skel, nodepth, blend = prop("bUsedWithSkeletalMesh"), prop("bDisableDepthTest"), prop("BlendMode")
+    log("Silhouette: %s skeletalMesh=%s noDepthTest=%s blendMode=%s", shortName(m),
+        tostring(skel), tostring(nodepth), tostring(blend))
+    if skel ~= true or nodepth ~= true then
+        log("Silhouette: that material can't be used on Spyro; using the box marker")
+        return false
+    end
+    sil.parent = m
+    sil.ok = true
+    log("Silhouette: on (hidden Spyros show in their own shape through walls)")
+    return true
+end
+
+local function isSilMaterial(m)
+    if not valid(m) then return false end
+    local okn, n = pcall(function() return m:GetFullName() end)
+    if okn and n:find("M_VFX_Std_RoT", 1, true) then return true end
+    local okp, par = pcall(function() return m.Parent end)
+    if okp and valid(par) then
+        local okq, pn = pcall(function() return par:GetFullName() end)
+        return okq and pn:find("M_VFX_Std_RoT", 1, true) ~= nil
+    end
+    return false
+end
+
+local function silMaterialFor(label, color, pawn)
+    local mid = sil.mids[label]
+    if valid(mid) then return mid end
+    local kml = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
+    if not valid(kml) then return nil end
+    mid = kml:CreateDynamicMaterialInstance(pawn, sil.parent)
+    if not valid(mid) then return nil end
+    -- The material's parameter names aren't readable from Lua: try the usual
+    -- color names (unknown names are ignored by the engine).
+    for _, n in ipairs(SIL_COLOR_PARAMS) do
+        pcall(function() mid:SetVectorParameterValue(FName(n), color) end)
+    end
+    sil.mids[label] = mid
+    return mid
+end
+
+local function silApply(label, pawn, color)
+    local mesh = pawn.Mesh
+    if not valid(mesh) then return end
+    local mid = silMaterialFor(label, color, pawn)
+    if not mid then return end
+    local n = mesh:GetNumMaterials()
+    local saved = {}
+    for i = 0, n - 1 do
+        saved[i] = mesh:GetMaterial(i)
+        mesh:SetMaterial(i, mid)
+    end
+    sil.on[label] = { pawn = pawn, mesh = mesh, saved = saved, n = n }
+end
+
+local function silRestore(label)
+    local st = sil.on[label]
+    sil.on[label] = nil
+    if not st or not valid(st.mesh) then return end
+    for i = 0, st.n - 1 do
+        local m = st.saved[i]
+        if valid(m) and not isSilMaterial(m) then st.mesh:SetMaterial(i, m) end
+    end
+end
+
+local function silhouetteFrame()
+    if not sil.ok then return end
+    for label, pawn in pairs({ P1 = state.lastP1Pawn, P2 = state.pawn2 }) do
+        local st = sil.on[label]
+        local want = OUTLINE.ON and state.enabled and valid(pawn)
+            and outline.hidden[shortName(pawn)] == true
+        if st and (not want or st.pawn ~= pawn) then
+            silRestore(label)
+            st = nil
+        end
+        if want and not st then
+            silApply(label, pawn, label == "P1" and OUTLINE.P1_COLOR or OUTLINE.P2_COLOR)
+        end
+    end
+end
+
+-- After a reload (Ctrl+R) a Spyro can still wear the silhouette material:
+-- copy the slot back from the other Spyro (same character class).
+local function recoverSilhouette()
+    local pawns = {}
+    for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
+        if valid(pc) and valid(pc.Pawn) and valid(pc.Pawn.Mesh) then table.insert(pawns, pc.Pawn) end
+    end
+    for _, p in ipairs(pawns) do
+        local mesh = p.Mesh
+        for i = 0, mesh:GetNumMaterials() - 1 do
+            if isSilMaterial(mesh:GetMaterial(i)) then
+                for _, q in ipairs(pawns) do
+                    if q ~= p and valid(q.Mesh) then
+                        local m = q.Mesh:GetMaterial(i)
+                        if valid(m) and not isSilMaterial(m) then
+                            mesh:SetMaterial(i, m)
+                            log("Silhouette: restored %s material slot %d after a reload", shortName(p), i)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+------------------------------------------------------------------------------
 -- Marker widgets
 ------------------------------------------------------------------------------
 -- Host: a new instance of a widget class the game already uses
@@ -949,19 +1087,9 @@ end
 local function makeImage(tree, imageCls, color, label)
     local img = StaticConstructObject(imageCls, tree)
     if not valid(img) then return nil end
-    pcall(function() img:SetColorAndOpacity(color) end)
-    -- Hollow box: draw only the brush edges. If the brush can't be edited,
-    -- use a see-through solid box instead.
-    local okb, errb = pcall(function()
-        img.Brush.DrawAs = 2 -- Border
-        img.Brush.Margin = { Left = 0.18, Top = 0.18, Right = 0.18, Bottom = 0.18 }
-        local now = img.Brush.DrawAs
-        if now ~= 2 then error("DrawAs reads back as " .. tostring(now)) end
-    end)
-    if not okb then
-        log("Outline: %s marker can't be hollow (%s); using a see-through box", label, tostring(errb))
-        pcall(function() img:SetColorAndOpacity({ R = color.R, G = color.G, B = color.B, A = 0.45 }) end)
-    end
+    -- See-through box (fallback when the silhouette can't be used). A hollow
+    -- Border brush drew as thin broken lines (test 2026-12-21 15:22).
+    pcall(function() img:SetColorAndOpacity({ R = color.R, G = color.G, B = color.B, A = 0.35 }) end)
     return img
 end
 
@@ -1022,6 +1150,34 @@ local function setupMarkers()
 end
 
 -- Fade a marker toward shown/hidden (no hard on/off).
+-- Each reload (Ctrl+R) used to leave its marker layer on screen, frozen.
+-- Ours are game containers whose root is a CanvasPanel holding only 1-2 Images.
+local function removeLeftoverMarkers()
+    local n = 0
+    for _, w in ipairs(FindAllOf("UI_GenericFullScreenContainer_C") or {}) do
+        if valid(w) then
+            local tree = w.WidgetTree
+            local root = nil
+            if valid(tree) then root = tree.RootWidget end
+            if valid(root) and className(root) == "CanvasPanel" then
+                local okc, count = pcall(function() return root:GetChildrenCount() end)
+                local ours = okc and type(count) == "number" and count >= 1 and count <= 2
+                if ours then
+                    for i = 0, count - 1 do
+                        local c = root:GetChildAt(i)
+                        if not valid(c) or className(c) ~= "Image" then ours = false end
+                    end
+                end
+                if ours then
+                    pcall(function() w:RemoveFromParent() end)
+                    n = n + 1
+                end
+            end
+        end
+    end
+    if n > 0 then log("Removed %d leftover marker layer(s) from earlier reloads", n) end
+end
+
 local function showItem(item, show, dt)
     local target = show and 1.0 or 0.0
     local a = item.alpha or 0.0
@@ -1097,7 +1253,7 @@ local function markerFrame(dt)
                     -- Canvas units are DPI-scaled: pixels / viewport scale.
                     item.slot:SetPosition({ X = sx / scale, Y = sy / scale })
                     item.slot:SetSize({ X = size * 1.25 / scale, Y = size / scale })
-                    show = hidden
+                    show = hidden and not sil.ok
                 end
             end
             showItem(item, show, dt)
@@ -1115,8 +1271,11 @@ local function scanMaterials()
         if valid(m) then
             local okd, domain = pcall(function() return m.MaterialDomain end)
             local okz, nodepth = pcall(function() return m.bDisableDepthTest end)
-            if okd and domain == 2 and #post < 25 then table.insert(post, m:GetFullName()) end
-            if okz and nodepth == true and #noDepth < 25 then table.insert(noDepth, m:GetFullName()) end
+            if okd and domain == 4 and #post < 25 then table.insert(post, m:GetFullName()) end
+            if okz and nodepth == true and #noDepth < 25 then
+                local oks, skel = pcall(function() return m.bUsedWithSkeletalMesh end)
+                table.insert(noDepth, m:GetFullName() .. " (skeletal " .. tostring(oks and skel) .. ")")
+            end
         end
     end
     log("Outline: scanned %d materials", #mats)
@@ -1128,8 +1287,14 @@ end
 local function outlineMaintain(pawn1)
     if not OUTLINE.ON or not valid(state.pawn2) then return end
     if not marker.tried then
-        local ok, err = pcall(setupMarkers)
-        if not ok then log("Outline setup error: %s", tostring(err)) end
+        local okc, silOk = pcall(checkSilhouette)
+        if not okc then log("Silhouette check error: %s", tostring(silOk)) end
+        if okc and silOk then
+            marker.tried = true -- no box needed
+        else
+            local ok, err = pcall(setupMarkers)
+            if not ok then log("Outline setup error: %s", tostring(err)) end
+        end
         local oks, errs = pcall(scanMaterials)
         if not oks then log("Outline material scan error: %s", tostring(errs)) end
     end
@@ -1148,6 +1313,11 @@ local function onFrame(dt)
     if not oko and not outline.errLogged then
         outline.errLogged = true
         log("outline error: %s", tostring(erro))
+    end
+    local oks, errs = pcall(silhouetteFrame)
+    if not oks and not sil.errLogged then
+        sil.errLogged = true
+        log("silhouette error: %s", tostring(errs))
     end
     local okd, errd = pcall(markerFrame, dt)
     if not okd and not outline.drawErrLogged then
@@ -1972,6 +2142,10 @@ end
 ExecuteInGameThread(function()
     local ok, err = pcall(recoverStaleCamera)
     if not ok then log("recoverStaleCamera error: %s", tostring(err)) end
+    local okm, errm = pcall(removeLeftoverMarkers)
+    if not okm then log("removeLeftoverMarkers error: %s", tostring(errm)) end
+    local oks, errs = pcall(recoverSilhouette)
+    if not oks then log("recoverSilhouette error: %s", tostring(errs)) end
     local okd, errd = pcall(inputDiagnostics, "on load")
     if not okd then log("inputDiagnostics error: %s", tostring(errd)) end
     if CAM.ON_AT_START then pcall(cameraOn) end
