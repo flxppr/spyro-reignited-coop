@@ -99,7 +99,7 @@ Edit the file in this repo, run `install.ps1` again, then press Ctrl+R in game.
 | Shared camera, turns on with player 2 | Works |
 | Boundary at ~16 m | Works |
 | Camera auto-follow | Not tested yet |
-| Hidden-Spyro marker and camera tilt | Not tested yet (the first version, drawn through the game's HUD, can't work: the game never runs that draw step) |
+| Hidden-Spyro marker and camera tilt | Being reworked: the wall check was set off by invisible trigger zones, and the box didn't draw. Third version not tested yet |
 | Player 2 drowning respawn | Not tested yet |
 | Known game issue | Movement starts ~3 s late and glides ~3 s after release. This also happens without UE4SS, so it isn't the mod |
 
