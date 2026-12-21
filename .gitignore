@@ -1,0 +1,15 @@
+# Never commit game files or UE4SS binaries: only our own scripts.
+*.pak
+*.exe
+*.dll
+*.zip
+UE4SS.log
+ue4ss/
+
+# Local junk
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
