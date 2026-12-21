@@ -13,7 +13,7 @@ A couch co-op mod for **Spyro Reignited Trilogy** (PC, Steam), built on [UE4SS](
 - **Leash**: if player 2 falls far behind, falls off the map or gets left behind by a portal, they're teleported next to player 1.
 - **Respawn**: if player 2 dies (drowning, pits), they come back next to player 1. When player 1 dies, the game respawns them as usual and player 2 follows.
 - **Pause**: only player 1 can pause (Esc). Player 2's Start/View buttons are switched off while they're in, because the game's menus only answer player 1.
-- **Hidden-Spyro marker**: when a wall hides a Spyro from the camera, a coloured box marks where it is (purple for P1, gold for P2), and the camera tilts to look from higher up.
+- **Hidden-Spyro outline**: when a wall hides a Spyro from the camera, it shows through the wall as a silhouette in its own shape (purple for P1, gold for P2), and the camera tilts to look from higher up. If the game's see-through material can't be used, a see-through coloured box is shown instead.
 
 ## Requirements
 
@@ -99,7 +99,7 @@ Edit the file in this repo, run `install.ps1` again, then press Ctrl+R in game.
 | Shared camera, turns on with player 2 | Works |
 | Boundary at ~16 m | Works |
 | Camera auto-follow | Not tested yet |
-| Hidden-Spyro marker and camera tilt | Being reworked: the wall check was set off by invisible trigger zones, and the box didn't draw. Third version not tested yet |
+| Hidden-Spyro outline and camera tilt | Being reworked: the box version blinked and left lines on screen. Silhouette version not tested yet |
 | Player 2 drowning respawn | Not tested yet |
 | Known game issue | Movement starts ~3 s late and glides ~3 s after release. This also happens without UE4SS, so it isn't the mod |
 
