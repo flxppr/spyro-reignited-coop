@@ -13,7 +13,7 @@ A couch co-op mod for **Spyro Reignited Trilogy** (PC, Steam), built on [UE4SS](
 - **Leash**: if player 2 falls far behind, falls off the map or gets left behind by a portal, they're teleported next to player 1.
 - **Respawn**: if player 2 dies (drowning, pits), they come back next to player 1. When player 1 dies, the game respawns them as usual and player 2 follows.
 - **Pause**: only player 1 can pause (Esc). Player 2's Start/View buttons are switched off while they're in, because the game's menus only answer player 1.
-- **Hidden-Spyro outline**: when a wall hides a Spyro from the camera, it shows through the wall as a silhouette in its own shape (purple for P1, gold for P2), and the camera tilts to look from higher up. If the game's see-through material can't be used, a see-through coloured box is shown instead.
+- **Camera tilt behind walls**: when a wall hides a Spyro from the camera, the camera tilts to look from higher up.
 
 ## Requirements
 
@@ -37,11 +37,12 @@ A couch co-op mod for **Spyro Reignited Trilogy** (PC, Steam), built on [UE4SS](
    ConsoleEnabled = 1
    ```
    The engine override is needed: this game's exe isn't detected on its own. The console and hot reload are for development.
-3. **The mod**: run the install script from this folder. It copies `mods\SpyroCoop` into `ue4ss\Mods\` and adds `SpyroCoop : 1` to `mods.txt`:
+3. **The mod**: download `SpyroCoop-<version>.zip` from [Releases](https://github.com/flxppr/spyro-reignited-coop/releases) (or clone this repo), extract it, and run the install script from that folder. It copies `mods\SpyroCoop` into `ue4ss\Mods\` and adds `SpyroCoop : 1` to `mods.txt`:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
    If your game isn't at `D:\SteamLibrary\steamapps\common\Spyro Reignited Trilogy`, add `-GameDir "<your game folder>"`.
+   To install by hand instead, copy the `mods\SpyroCoop` folder into `<game>\Falcon\Binaries\Win64\ue4ss\Mods\` and add the line `SpyroCoop : 1` to `ue4ss\Mods\mods.txt`, above the `Keybinds` line.
 4. Start the game. Player 2 joins on their own a few seconds after player 1 is in a level.
 
 To remove the mod, delete `ue4ss\Mods\SpyroCoop` (or set it to `0` in `mods.txt`). To remove UE4SS too, delete `dwmapi.dll` and the `ue4ss` folder.
@@ -67,8 +68,7 @@ All tuning lives in tables at the top of [`mods/SpyroCoop/Scripts/main.lua`](mod
 
 - `CONFIG`: auto-join, input mode, leash distances, respawn timing.
 - `TETHER`: the boundary (`MAX_SEP`, in Unreal units; 100 = 1 m).
-- `CAM`: camera distance and zoom, tilt, turn speed, inversion, auto-follow and the hidden-Spyro tilt.
-- `OUTLINE`: the hidden-Spyro marker colours and how often walls are checked.
+- `CAM`: camera distance and zoom, tilt, turn speed, inversion, auto-follow and the tilt when a wall hides a Spyro.
 
 Edit the file in this repo, run `install.ps1` again, then press Ctrl+R in game.
 
@@ -99,7 +99,8 @@ Edit the file in this repo, run `install.ps1` again, then press Ctrl+R in game.
 | Shared camera, turns on with player 2 | Works |
 | Boundary at ~16 m | Works |
 | Camera auto-follow | Not tested yet |
-| Hidden-Spyro outline and camera tilt | Being reworked: the box version blinked and left lines on screen. Silhouette version not tested yet |
+| Camera tilt when a wall hides a Spyro | Not tested yet |
+| Outline of a Spyro behind a wall | Not possible yet: the game has no effect that can draw it. It needs a custom outline material made in Unreal Engine 4.19 (see PLAN.md) |
 | Player 2 drowning respawn | Not tested yet |
 | Known game issue | Movement starts ~3 s late and glides ~3 s after release. This also happens without UE4SS, so it isn't the mod |
 
@@ -110,7 +111,7 @@ Edit the file in this repo, run `install.ps1` again, then press Ctrl+R in game.
 3. Shared progress: gems, dragons and eggs count for both players
 4. C++ UE4SS mod with Steam P2P transport (UDP fallback for LAN)
 5. Online: synced puppet Spyros, host-owned progress, level changes follow the host
-6. Polish: lobby through Steam invites, player 2 colour tint, resync on join
+6. Polish: lobby through Steam invites, player 2 colour tint, resync on join, an outline for a Spyro behind a wall (custom material)
 
 ## Notes
 
