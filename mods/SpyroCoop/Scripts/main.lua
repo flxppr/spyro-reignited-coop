@@ -6,7 +6,7 @@
 --
 -- Keys (in game):
 --   F2  Shared camera on/off (on by itself once P2 joins; frames both Spyros; either player can orbit it;
---       swings to follow the running direction when nobody turns it; marker over a Spyro behind a wall)
+--       swings to follow the running direction when nobody turns it; tilts up when a wall hides a Spyro)
 --   F11 Unstick: unpause and restore game input for both players (logs before/after)
 --   F5  Join: P2 joins and stays (auto-respawn on)
 --   F8  Leave: remove P2 and stop auto-respawn
@@ -90,18 +90,7 @@ local CAM = {
     REVEAL_AFTER = 0.6,      -- seconds hidden (from the normal camera spot) before tilting
     REVEAL_RELEASE = 1.5,    -- seconds clear (from the normal camera spot) before tilting back
     REVEAL_PITCH = -50.0,
-}
-
--- Outline: an on-screen marker (hollow box) over a Spyro the camera can't
--- see (behind a wall). Colors are R,G,B,A from 0 to 1.
-local OUTLINE = {
-    ON = true,
-    CHECK_EVERY = 0.1,     -- seconds between wall checks
-    P1_COLOR = { R = 0.75, G = 0.45, B = 1.0, A = 1.0 },  -- purple
-    P2_COLOR = { R = 1.0, G = 0.75, B = 0.15, A = 1.0 },  -- gold
-    SHOW_AFTER = 0.3,      -- seconds hidden before the marker appears
-    HIDE_AFTER = 0.7,      -- seconds visible before it goes away
-    FADE_SPEED = 8.0,      -- fade in/out speed (higher = quicker)
+    REVEAL_CHECK_EVERY = 0.1, -- seconds between wall checks
 }
 
 local TAG = "[SpyroCoop] "
@@ -682,27 +671,23 @@ local function tetherTick()
     end
 end
 
--- Outline for a Spyro hidden behind a wall (see OUTLINE).
--- 1) Every CHECK_EVERY s, trace from the camera to each Spyro (Visibility
---    channel). Hidden = both a body and a head trace are blocked twice in a row.
--- 2) The marker is a UMG widget (an Image, drawn as a hollow box when the brush
---    allows it) placed over the Spyro each frame. The HUD route doesn't work:
---    GameHud_C has no ReceiveDrawHUD, so the engine never runs that event, and
---    Shipping builds have no debug drawing. Hosting is described at
---    "Marker widgets" below.
--- Invisible trigger zones and volumes also block Visibility traces (first
--- test: every hit was TriggerCapsule2_6), so those are skipped and remembered.
-local outline = {
+-- Wall check for the camera tilt (CAM.REVEAL): every REVEAL_CHECK_EVERY s,
+-- trace from where the camera would be at its normal pitch to each Spyro
+-- (Visibility channel, body and head). If one stays hidden, the camera tilts
+-- up; deciding from the normal spot (not the tilted one) avoids a tilt loop.
+-- Invisible trigger zones, volumes, signs and effects block Visibility
+-- traces too, so they're skipped.
+-- (An on-screen marker for hidden Spyros was tried and removed on
+-- 2026-12-21: see PLAN.md. A real Spyro-shaped outline needs a custom
+-- post-process material; the game has none.)
+local walls = {
     timer = 0.0,
-    hidden = {},          -- [pawn name] = true while hidden
-    streak = {},          -- [pawn name] = consecutive checks that disagree with `hidden`
-    homeHiddenSince = nil, homeClearSince = nil, revealing = false, -- camera tilt state
-    noIgnore = false,     -- the ignore-actors list failed once: trace without it
     skip = {},            -- [actor name] = invisible blocker to ignore from now on
     skipLogs = 0,
     hitLogs = 0,
-    logs = 0,
-    errLogged = false, drawErrLogged = false,
+    noIgnore = false,     -- the ignore-actors list failed once: trace without it
+    homeHiddenSince = nil, homeClearSince = nil, revealing = false,
+    errLogged = false,
 }
 local NO_COLOR = { R = 0.0, G = 0.0, B = 0.0, A = 0.0 }
 
@@ -758,9 +743,9 @@ end
 
 -- Log what a blocked trace hit (first few only), to tune false positives.
 local function logHit(label, actor, comp)
-    if outline.hitLogs >= 8 then return end
-    outline.hitLogs = outline.hitLogs + 1
-    log("Outline: %s view blocked by %s (%s), component %s (%s)", label,
+    if walls.hitLogs >= 8 then return end
+    walls.hitLogs = walls.hitLogs + 1
+    log("Walls: %s view blocked by %s (%s), component %s (%s)", label,
         actor and shortName(actor) or "?", actor and className(actor) or "?",
         comp and shortName(comp) or "?", comp and className(comp) or "?")
 end
@@ -769,22 +754,22 @@ end
 local function ignoreList(pawn, other)
     local list = { pawn }
     if valid(other) then table.insert(list, other) end
-    for key, a in pairs(outline.skip) do
-        if valid(a) then table.insert(list, a) else outline.skip[key] = nil end
+    for key, a in pairs(walls.skip) do
+        if valid(a) then table.insert(list, a) else walls.skip[key] = nil end
     end
     return list
 end
 
 local function rememberSkip(actor, why)
     local key = shortName(actor)
-    if outline.skip[key] then return end
+    if walls.skip[key] then return end
     local n = 0
-    for _ in pairs(outline.skip) do n = n + 1 end
+    for _ in pairs(walls.skip) do n = n + 1 end
     if n >= 48 then return end
-    outline.skip[key] = actor
-    if outline.skipLogs < 10 then
-        outline.skipLogs = outline.skipLogs + 1
-        log("Outline: ignoring %s (%s): not a wall", key, tostring(why))
+    walls.skip[key] = actor
+    if walls.skipLogs < 10 then
+        walls.skipLogs = walls.skipLogs + 1
+        log("Walls: ignoring %s (%s): not a wall", key, tostring(why))
     end
 end
 
@@ -802,7 +787,7 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
     local k = (len - stop) / len
     local to = { X = from.X + dx * k, Y = from.Y + dy * k, Z = from.Z + dz * k }
 
-    local ignore = outline.noIgnore and {} or ignoreList(pawn, other)
+    local ignore = walls.noIgnore and {} or ignoreList(pawn, other)
     local ux, uy, uz = dx / len, dy / len, dz / len
     local remaining = len - stop
     for _ = 1, 6 do
@@ -810,16 +795,16 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
         local ok, hit = pcall(function()
             return ksl:LineTraceSingle(pawn, from, to, 0, false, ignore, 0, outHit, true, NO_COLOR, NO_COLOR, 0.0)
         end)
-        if not ok and not outline.noIgnore then
-            outline.noIgnore = true
-            log("Outline: trace with an ignore list failed (%s); tracing without it", tostring(hit))
+        if not ok and not walls.noIgnore then
+            walls.noIgnore = true
+            log("Walls: trace with an ignore list failed (%s); tracing without it", tostring(hit))
             return traceBlocked(ksl, from, pawn, other, zOff, label)
         end
         if not ok then error(hit) end
         if hit ~= true then return false end
         local actor, comp = hitObject(outHit.Actor), hitObject(outHit.Component)
         local skip, why, wholeActor = nonVisualHit(actor, comp)
-        if not skip or outline.noIgnore or not actor then
+        if not skip or walls.noIgnore or not actor then
             if zOff > 0 then logHit(label, actor, comp) end
             return true
         end
@@ -849,477 +834,53 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
     return false -- only invisible things in the way
 end
 
-local function updateHidden(label, pawn, isHidden)
-    local key = shortName(pawn)
-    local was = outline.hidden[key] == true
-    if isHidden == was then
-        outline.streak[key] = 0
+local function wallTick(dt)
+    if not CAM.REVEAL or not state.enabled or not cam.on or not cam.tgt then
+        walls.homeHiddenSince, walls.homeClearSince, walls.revealing = nil, nil, false
         return
     end
-    outline.streak[key] = (outline.streak[key] or 0) + 1
-    -- Slow to appear, slower to go away: no blinking at wall edges.
-    local need = isHidden and OUTLINE.SHOW_AFTER or OUTLINE.HIDE_AFTER
-    if outline.streak[key] * OUTLINE.CHECK_EVERY < need then return end
-    outline.streak[key] = 0
-    outline.hidden[key] = isHidden or nil
-    if outline.logs < 12 then
-        outline.logs = outline.logs + 1
-        log("Outline: %s %s", label, isHidden and "hidden behind something: showing marker" or "visible again")
-    end
-end
-
-local function outlineTick(dt)
-    if not OUTLINE.ON or not state.enabled then return end
-    outline.timer = outline.timer + dt
-    if outline.timer < OUTLINE.CHECK_EVERY then return end
-    outline.timer = 0.0
-    local pc1 = state.pc1
-    if not valid(pc1) then return end
-    local cmgr = pc1.PlayerCameraManager
-    if not valid(cmgr) then return end
+    walls.timer = walls.timer + dt
+    if walls.timer < CAM.REVEAL_CHECK_EVERY then return end
+    walls.timer = 0.0
     local ksl = kismetSystem()
     if not ksl then return end
-    local from = cmgr:GetCameraLocation()
 
     local p1, p2 = state.lastP1Pawn, state.pawn2
     local list = {}
     if valid(p1) and not state.p1Dead then table.insert(list, { "P1", p1, p2 }) end
     if valid(p2) and not state.p2DeadSince then table.insert(list, { "P2", p2, p1 }) end
-    local live = {}
-    for _, e in ipairs(list) do
-        local label, pawn, other = e[1], e[2], e[3]
-        local hidden = traceBlocked(ksl, from, pawn, other, 0.0, label)
-            and traceBlocked(ksl, from, pawn, other, 45.0, label)
-        updateHidden(label, pawn, hidden)
-        live[shortName(pawn)] = true
-    end
-    -- Forget Spyros that are gone (respawned, dead) so no marker sticks around.
-    for k, _ in pairs(outline.hidden) do
-        if not live[k] then outline.hidden[k] = nil end
-    end
 
-    -- Camera tilt: decide from where the camera would be at its normal pitch,
-    -- not where it is now. Deciding from the tilted spot made a loop: tilt up,
-    -- Spyro visible, tilt back, hidden again (seen as the marker blinking).
-    if CAM.REVEAL and cam.on and cam.tgt then
-        local pr, yr = math.rad(CAM.PITCH), math.rad(cam.yaw)
-        local home = {
-            X = cam.tgt.X - math.cos(pr) * math.cos(yr) * cam.dist,
-            Y = cam.tgt.Y - math.cos(pr) * math.sin(yr) * cam.dist,
-            Z = cam.tgt.Z - math.sin(pr) * cam.dist,
-        }
-        local any = false
-        for _, e in ipairs(list) do
-            if traceBlocked(ksl, home, e[2], e[3], 0.0, e[1]) and traceBlocked(ksl, home, e[2], e[3], 45.0, e[1]) then
-                any = true
-            end
+    local pr, yr = math.rad(CAM.PITCH), math.rad(cam.yaw)
+    local home = {
+        X = cam.tgt.X - math.cos(pr) * math.cos(yr) * cam.dist,
+        Y = cam.tgt.Y - math.cos(pr) * math.sin(yr) * cam.dist,
+        Z = cam.tgt.Z - math.sin(pr) * cam.dist,
+    }
+    local any = false
+    for _, e in ipairs(list) do
+        if traceBlocked(ksl, home, e[2], e[3], 0.0, e[1]) and traceBlocked(ksl, home, e[2], e[3], 45.0, e[1]) then
+            any = true
         end
-        local now = os.clock()
-        if any then
-            outline.homeHiddenSince = outline.homeHiddenSince or now
-            outline.homeClearSince = nil
-        else
-            outline.homeClearSince = outline.homeClearSince or now
-            outline.homeHiddenSince = nil
-        end
+    end
+    local now = os.clock()
+    if any then
+        walls.homeHiddenSince = walls.homeHiddenSince or now
+        walls.homeClearSince = nil
     else
-        outline.homeHiddenSince, outline.homeClearSince, outline.revealing = nil, nil, false
+        walls.homeClearSince = walls.homeClearSince or now
+        walls.homeHiddenSince = nil
     end
 end
 
 -- Whether the camera should be tilted up to see a hidden Spyro.
 revealWanted = function()
     local now = os.clock()
-    if outline.homeHiddenSince and now - outline.homeHiddenSince > CAM.REVEAL_AFTER then
-        outline.revealing = true
-    elseif outline.homeClearSince and now - outline.homeClearSince > CAM.REVEAL_RELEASE then
-        outline.revealing = false
+    if walls.homeHiddenSince and now - walls.homeHiddenSince > CAM.REVEAL_AFTER then
+        walls.revealing = true
+    elseif walls.homeClearSince and now - walls.homeClearSince > CAM.REVEAL_RELEASE then
+        walls.revealing = false
     end
-    return outline.revealing == true
-end
-
-------------------------------------------------------------------------------
--- Silhouette: Spyro-shaped outline through walls
-------------------------------------------------------------------------------
--- The game ships a VFX material that ignores depth, so it draws over walls:
--- M_VFX_Std_RoT (found by the material scan, 2026-12-21). While a Spyro is
--- hidden, its mesh materials are swapped for a tinted instance of it, so the
--- Spyro shows through the wall in its own shape; they're put back as soon as
--- it's visible. Used only if the material is allowed on skeletal meshes
--- (otherwise the engine draws its default grid material); else the box is used.
-local SIL_MATERIAL = "/VFX_Spryo/Shared/Materials/M_VFX_Std_RoT.M_VFX_Std_RoT"
-local SIL_COLOR_PARAMS = { "Color", "BaseColor", "Tint", "TintColor", "EmissiveColor", "Emissive", "Colour" }
-local sil = {
-    checked = false, ok = false, parent = nil,
-    mids = {},   -- [label] = tinted material instance
-    on = {},     -- [label] = { pawn, mesh, saved = {[slot] = material}, n }
-    errLogged = false,
-}
-
-local function checkSilhouette()
-    if sil.checked then return sil.ok end
-    sil.checked = true
-    local m = StaticFindObject(SIL_MATERIAL)
-    if not valid(m) then
-        log("Silhouette: %s isn't loaded; using the box marker", SIL_MATERIAL)
-        return false
-    end
-    local function prop(n)
-        local ok, v = pcall(function() return m[n] end)
-        if ok then return v end
-        return nil
-    end
-    local skel, nodepth, blend = prop("bUsedWithSkeletalMesh"), prop("bDisableDepthTest"), prop("BlendMode")
-    log("Silhouette: %s skeletalMesh=%s noDepthTest=%s blendMode=%s", shortName(m),
-        tostring(skel), tostring(nodepth), tostring(blend))
-    if skel ~= true or nodepth ~= true then
-        log("Silhouette: that material can't be used on Spyro; using the box marker")
-        return false
-    end
-    sil.parent = m
-    sil.ok = true
-    log("Silhouette: on (hidden Spyros show in their own shape through walls)")
-    return true
-end
-
-local function isSilMaterial(m)
-    if not valid(m) then return false end
-    local okn, n = pcall(function() return m:GetFullName() end)
-    if okn and n:find("M_VFX_Std_RoT", 1, true) then return true end
-    local okp, par = pcall(function() return m.Parent end)
-    if okp and valid(par) then
-        local okq, pn = pcall(function() return par:GetFullName() end)
-        return okq and pn:find("M_VFX_Std_RoT", 1, true) ~= nil
-    end
-    return false
-end
-
-local function silMaterialFor(label, color, pawn)
-    local mid = sil.mids[label]
-    if valid(mid) then return mid end
-    local kml = StaticFindObject("/Script/Engine.Default__KismetMaterialLibrary")
-    if not valid(kml) then return nil end
-    mid = kml:CreateDynamicMaterialInstance(pawn, sil.parent)
-    if not valid(mid) then return nil end
-    -- The material's parameter names aren't readable from Lua: try the usual
-    -- color names (unknown names are ignored by the engine).
-    for _, n in ipairs(SIL_COLOR_PARAMS) do
-        pcall(function() mid:SetVectorParameterValue(FName(n), color) end)
-    end
-    sil.mids[label] = mid
-    return mid
-end
-
-local function silApply(label, pawn, color)
-    local mesh = pawn.Mesh
-    if not valid(mesh) then return end
-    local mid = silMaterialFor(label, color, pawn)
-    if not mid then return end
-    local n = mesh:GetNumMaterials()
-    local saved = {}
-    for i = 0, n - 1 do
-        saved[i] = mesh:GetMaterial(i)
-        mesh:SetMaterial(i, mid)
-    end
-    sil.on[label] = { pawn = pawn, mesh = mesh, saved = saved, n = n }
-end
-
-local function silRestore(label)
-    local st = sil.on[label]
-    sil.on[label] = nil
-    if not st or not valid(st.mesh) then return end
-    for i = 0, st.n - 1 do
-        local m = st.saved[i]
-        if valid(m) and not isSilMaterial(m) then st.mesh:SetMaterial(i, m) end
-    end
-end
-
-local function silhouetteFrame()
-    if not sil.ok then return end
-    for label, pawn in pairs({ P1 = state.lastP1Pawn, P2 = state.pawn2 }) do
-        local st = sil.on[label]
-        local want = OUTLINE.ON and state.enabled and valid(pawn)
-            and outline.hidden[shortName(pawn)] == true
-        if st and (not want or st.pawn ~= pawn) then
-            silRestore(label)
-            st = nil
-        end
-        if want and not st then
-            silApply(label, pawn, label == "P1" and OUTLINE.P1_COLOR or OUTLINE.P2_COLOR)
-        end
-    end
-end
-
--- After a reload (Ctrl+R) a Spyro can still wear the silhouette material:
--- copy the slot back from the other Spyro (same character class).
-local function recoverSilhouette()
-    local pawns = {}
-    for _, pc in ipairs(FindAllOf("PlayerController") or {}) do
-        if valid(pc) and valid(pc.Pawn) and valid(pc.Pawn.Mesh) then table.insert(pawns, pc.Pawn) end
-    end
-    for _, p in ipairs(pawns) do
-        local mesh = p.Mesh
-        for i = 0, mesh:GetNumMaterials() - 1 do
-            if isSilMaterial(mesh:GetMaterial(i)) then
-                for _, q in ipairs(pawns) do
-                    if q ~= p and valid(q.Mesh) then
-                        local m = q.Mesh:GetMaterial(i)
-                        if valid(m) and not isSilMaterial(m) then
-                            mesh:SetMaterial(i, m)
-                            log("Silhouette: restored %s material slot %d after a reload", shortName(p), i)
-                            break
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
-------------------------------------------------------------------------------
--- Marker widgets
-------------------------------------------------------------------------------
--- Host: a new instance of a widget class the game already uses
--- (UI_GenericFullScreenContainer_C). Before it is shown, its widget tree root
--- is replaced by our own CanvasPanel holding one Image per player, so none of
--- the game's own layout is drawn. Positions are set through the canvas slots.
-local marker = {
-    tried = false, ok = false,
-    widget = nil, canvas = nil,
-    items = {},   -- { P1 = { image, slot, shown }, P2 = ... }
-    wll = nil,
-}
-local HOST_CLASSES = { "UI_GenericFullScreenContainer_C" }
-
-local function findHostClass()
-    for _, name in ipairs(HOST_CLASSES) do
-        local objs = FindAllOf(name)
-        if objs then
-            for _, o in ipairs(objs) do
-                if valid(o) then
-                    local cls = o:GetClass()
-                    if valid(cls) then return cls end
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function makeImage(tree, imageCls, color, label)
-    local img = StaticConstructObject(imageCls, tree)
-    if not valid(img) then return nil end
-    -- See-through box (fallback when the silhouette can't be used). A hollow
-    -- Border brush drew as thin broken lines (test 2026-12-21 15:22).
-    pcall(function() img:SetColorAndOpacity({ R = color.R, G = color.G, B = color.B, A = 0.35 }) end)
-    return img
-end
-
-local function setupMarkers()
-    if marker.tried then return end
-    local pc1 = state.pc1
-    if not valid(pc1) then return end
-    marker.tried = true
-    local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
-    local imageCls = StaticFindObject("/Script/UMG.Image")
-    local canvasCls = StaticFindObject("/Script/UMG.CanvasPanel")
-    if not valid(wbl) or not valid(imageCls) or not valid(canvasCls) then
-        log("Outline: UMG classes not found")
-        return
-    end
-    local hostCls = findHostClass()
-    if not hostCls then
-        log("Outline: no host widget class found (%s)", table.concat(HOST_CLASSES, ", "))
-        return
-    end
-    local widget = wbl:Create(pc1, hostCls, pc1)
-    if not valid(widget) then log("Outline: couldn't create %s", hostCls:GetFullName()); return end
-    local tree = widget.WidgetTree
-    if not valid(tree) then log("Outline: host has no widget tree"); return end
-    local canvas = StaticConstructObject(canvasCls, tree)
-    if not valid(canvas) then log("Outline: couldn't make a CanvasPanel"); return end
-    tree.RootWidget = canvas
-
-    for _, e in ipairs({ { "P1", OUTLINE.P1_COLOR }, { "P2", OUTLINE.P2_COLOR } }) do
-        local img = makeImage(tree, imageCls, e[2], e[1])
-        if valid(img) then
-            local slot = canvas:AddChildToCanvas(img)
-            if valid(slot) then
-                pcall(function() slot:SetAutoSize(false) end)
-                pcall(function() slot:SetAlignment({ X = 0.5, Y = 0.5 }) end)
-                img:SetVisibility(2) -- Hidden until needed
-                marker.items[e[1]] = { image = img, slot = slot, alpha = 0.0, visible = false }
-            else
-                log("Outline: %s marker has no canvas slot", e[1])
-            end
-        else
-            log("Outline: couldn't make the %s marker image", e[1])
-        end
-    end
-    if marker.items.P1 == nil and marker.items.P2 == nil then return end
-
-    widget:AddToViewport(50)
-    widget:SetVisibility(3) -- HitTestInvisible: never takes mouse clicks
-    marker.widget, marker.canvas = widget, canvas
-    marker.ok = true
-    -- The host is a menu container class: make sure creating it didn't hand
-    -- input to the UI (only during play, never while a menu is open).
-    pcall(function()
-        local gs = gameplayStatics()
-        if gs and not gs:IsGamePaused(pc1) then wbl:SetInputMode_GameOnly(pc1) end
-    end)
-    log("Outline: markers ready (host %s)", shortName(widget))
-end
-
--- Fade a marker toward shown/hidden (no hard on/off).
--- Each reload (Ctrl+R) used to leave its marker layer on screen, frozen.
--- Ours are game containers whose root is a CanvasPanel holding only 1-2 Images.
-local function removeLeftoverMarkers()
-    local n = 0
-    for _, w in ipairs(FindAllOf("UI_GenericFullScreenContainer_C") or {}) do
-        if valid(w) then
-            local tree = w.WidgetTree
-            local root = nil
-            if valid(tree) then root = tree.RootWidget end
-            if valid(root) and className(root) == "CanvasPanel" then
-                local okc, count = pcall(function() return root:GetChildrenCount() end)
-                local ours = okc and type(count) == "number" and count >= 1 and count <= 2
-                if ours then
-                    for i = 0, count - 1 do
-                        local c = root:GetChildAt(i)
-                        if not valid(c) or className(c) ~= "Image" then ours = false end
-                    end
-                end
-                if ours then
-                    pcall(function() w:RemoveFromParent() end)
-                    n = n + 1
-                end
-            end
-        end
-    end
-    if n > 0 then log("Removed %d leftover marker layer(s) from earlier reloads", n) end
-end
-
-local function showItem(item, show, dt)
-    local target = show and 1.0 or 0.0
-    local a = item.alpha or 0.0
-    if dt then
-        a = a + (target - a) * (1.0 - math.exp(-OUTLINE.FADE_SPEED * dt))
-        if math.abs(a - target) < 0.02 then a = target end
-    else
-        a = target
-    end
-    local visible = a > 0.0
-    if item.visible ~= visible then
-        item.visible = visible
-        item.image:SetVisibility(visible and 3 or 2) -- HitTestInvisible / Hidden
-    end
-    if item.alpha == nil or math.abs(a - item.alpha) > 0.01 or a == target then
-        if item.alpha ~= a then item.image:SetRenderOpacity(a) end
-        item.alpha = a
-    end
-end
-
--- Screen position and size (pixels) of a Spyro, from the camera's view.
-local function projectPawn(pawn, cloc, crot, fov, vw, vh)
-    local loc = pawn:K2_GetActorLocation()
-    local yr, pr = math.rad(crot.Yaw), math.rad(crot.Pitch)
-    local cy, sy, cp, sp = math.cos(yr), math.sin(yr), math.cos(pr), math.sin(pr)
-    local fx, fy, fz = cp * cy, cp * sy, sp
-    local rx, ry = -sy, cy
-    local ux, uy, uz = -sp * cy, -sp * sy, cp
-    local dx, dy, dz = loc.X - cloc.X, loc.Y - cloc.Y, loc.Z - cloc.Z
-    local z = dx * fx + dy * fy + dz * fz
-    if z < 20.0 then return nil end
-    local x = dx * rx + dy * ry
-    local y = dx * ux + dy * uy + dz * uz
-    local t = math.tan(math.rad(fov) * 0.5)
-    local half = vw * 0.5
-    local sx = half + (x / (z * t)) * half
-    local syy = vh * 0.5 - (y / (z * t)) * half
-    local hh = 60.0
-    local cc = pawn.CapsuleComponent
-    if valid(cc) then hh = cc:GetScaledCapsuleHalfHeight() end
-    local size = math.max(((hh * 2.0) / (z * t)) * half * 1.3, 28.0)
-    return sx, syy, size
-end
-
-local function markerFrame(dt)
-    if not marker.ok then return end
-    local pc1 = state.pc1
-    if not OUTLINE.ON or not state.enabled or not valid(pc1) or not valid(marker.widget) then
-        for _, item in pairs(marker.items) do
-            if valid(item.image) then showItem(item, false) end
-        end
-        return
-    end
-    local cmgr = pc1.PlayerCameraManager
-    if not valid(marker.wll) then marker.wll = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary") end
-    local wll = marker.wll
-    if not valid(cmgr) or not valid(wll) then return end
-    local vs = wll:GetViewportSize(pc1)
-    local vw, vh = vs.X, vs.Y
-    if not vw or vw <= 0 then return end
-    local scale = wll:GetViewportScale(pc1)
-    if type(scale) ~= "number" or scale <= 0 then scale = 1.0 end
-    local cloc, crot, fov = cmgr:GetCameraLocation(), cmgr:GetCameraRotation(), cmgr:GetFOVAngle()
-    for label, pawn in pairs({ P1 = state.lastP1Pawn, P2 = state.pawn2 }) do
-        local item = marker.items[label]
-        if item and valid(item.image) and valid(item.slot) then
-            local show = false
-            local hidden = valid(pawn) and outline.hidden[shortName(pawn)] == true
-            -- Keep following the Spyro while the marker fades out too.
-            if valid(pawn) and (hidden or (item.alpha or 0) > 0) then
-                local sx, sy, size = projectPawn(pawn, cloc, crot, fov, vw, vh)
-                if sx then
-                    -- Canvas units are DPI-scaled: pixels / viewport scale.
-                    item.slot:SetPosition({ X = sx / scale, Y = sy / scale })
-                    item.slot:SetSize({ X = size * 1.25 / scale, Y = size / scale })
-                    show = hidden and not sil.ok
-                end
-            end
-            showItem(item, show, dt)
-        end
-    end
-end
-
--- One-time scan of loaded materials for anything that could draw a real
--- Spyro-shaped outline: post-process materials, or translucent ones that
--- ignore depth (draw through walls). Logged only; nothing is changed.
-local function scanMaterials()
-    local mats = FindAllOf("Material") or {}
-    local post, noDepth = {}, {}
-    for _, m in ipairs(mats) do
-        if valid(m) then
-            local okd, domain = pcall(function() return m.MaterialDomain end)
-            local okz, nodepth = pcall(function() return m.bDisableDepthTest end)
-            if okd and domain == 4 and #post < 25 then table.insert(post, m:GetFullName()) end
-            if okz and nodepth == true and #noDepth < 25 then
-                local oks, skel = pcall(function() return m.bUsedWithSkeletalMesh end)
-                table.insert(noDepth, m:GetFullName() .. " (skeletal " .. tostring(oks and skel) .. ")")
-            end
-        end
-    end
-    log("Outline: scanned %d materials", #mats)
-    log("Outline:   post-process materials (%d): %s", #post, table.concat(post, " | "))
-    log("Outline:   draw-through-walls materials (%d): %s", #noDepth, table.concat(noDepth, " | "))
-end
-
--- From maintain(): build the markers once both Spyros exist.
-local function outlineMaintain(pawn1)
-    if not OUTLINE.ON or not valid(state.pawn2) then return end
-    if not marker.tried then
-        local okc, silOk = pcall(checkSilhouette)
-        if not okc then log("Silhouette check error: %s", tostring(silOk)) end
-        if okc and silOk then
-            marker.tried = true -- no box needed
-        else
-            local ok, err = pcall(setupMarkers)
-            if not ok then log("Outline setup error: %s", tostring(err)) end
-        end
-        local oks, errs = pcall(scanMaterials)
-        if not oks then log("Outline material scan error: %s", tostring(errs)) end
-    end
+    return walls.revealing == true
 end
 
 -- Per-frame update on the game thread.
@@ -1331,20 +892,10 @@ local function onFrame(dt)
         tether.errLogged = true
         log("boundary error: %s", tostring(errt))
     end
-    local oko, erro = pcall(outlineTick, dt)
-    if not oko and not outline.errLogged then
-        outline.errLogged = true
-        log("outline error: %s", tostring(erro))
-    end
-    local oks, errs = pcall(silhouetteFrame)
-    if not oks and not sil.errLogged then
-        sil.errLogged = true
-        log("silhouette error: %s", tostring(errs))
-    end
-    local okd, errd = pcall(markerFrame, dt)
-    if not okd and not outline.drawErrLogged then
-        outline.drawErrLogged = true
-        log("marker error: %s", tostring(errd))
+    local okw, errw = pcall(wallTick, dt)
+    if not okw and not walls.errLogged then
+        walls.errLogged = true
+        log("wall check error: %s", tostring(errw))
     end
     if not cam.on then return end
     local ok, err = pcall(camTick, dt)
@@ -1612,8 +1163,6 @@ local function maintain()
 
     trackLook("P1", pawn1)
     trackLook("P2", state.pawn2)
-
-    outlineMaintain(pawn1)
 
     -- Both Spyros are in: switch to the shared camera that frames them both.
     if CAM.AUTO_ON and not cam.on and not cam.userOff and valid(state.pawn2) then
@@ -2164,10 +1713,6 @@ end
 ExecuteInGameThread(function()
     local ok, err = pcall(recoverStaleCamera)
     if not ok then log("recoverStaleCamera error: %s", tostring(err)) end
-    local okm, errm = pcall(removeLeftoverMarkers)
-    if not okm then log("removeLeftoverMarkers error: %s", tostring(errm)) end
-    local oks, errs = pcall(recoverSilhouette)
-    if not oks then log("recoverSilhouette error: %s", tostring(errs)) end
     local okd, errd = pcall(inputDiagnostics, "on load")
     if not okd then log("inputDiagnostics error: %s", tostring(errd)) end
     if CAM.ON_AT_START then pcall(cameraOn) end
