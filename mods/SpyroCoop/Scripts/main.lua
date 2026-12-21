@@ -742,7 +742,7 @@ local function nonVisualHit(actor, comp)
     if actor then
         local an = className(actor)
         for _, word in ipairs(NON_VISUAL_ACTOR) do
-            if an:find(word) then return true, an end
+            if an:find(word) then return true, an, true end -- the whole actor is invisible
         end
     end
     if comp then
@@ -753,7 +753,7 @@ local function nonVisualHit(actor, comp)
         local okv, vis = pcall(function() return comp:IsVisible() end)
         if okv and vis == false then return true, cn .. " (invisible)" end
     end
-    return false, nil
+    return false, nil, false
 end
 
 -- Log what a blocked trace hit (first few only), to tune false positives.
@@ -803,7 +803,9 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
     local to = { X = from.X + dx * k, Y = from.Y + dy * k, Z = from.Z + dz * k }
 
     local ignore = outline.noIgnore and {} or ignoreList(pawn, other)
-    for _ = 1, 4 do
+    local ux, uy, uz = dx / len, dy / len, dz / len
+    local remaining = len - stop
+    for _ = 1, 6 do
         local outHit = {}
         local ok, hit = pcall(function()
             return ksl:LineTraceSingle(pawn, from, to, 0, false, ignore, 0, outHit, true, NO_COLOR, NO_COLOR, 0.0)
@@ -816,13 +818,33 @@ local function traceBlocked(ksl, from, pawn, other, zOff, label)
         if not ok then error(hit) end
         if hit ~= true then return false end
         local actor, comp = hitObject(outHit.Actor), hitObject(outHit.Component)
-        local skip, why = nonVisualHit(actor, comp)
+        local skip, why, wholeActor = nonVisualHit(actor, comp)
         if not skip or outline.noIgnore or not actor then
             if zOff > 0 then logHit(label, actor, comp) end
             return true
         end
-        rememberSkip(actor, why)
-        table.insert(ignore, actor)
+        if wholeActor then
+            -- Trigger zones, volumes: ignore the whole actor from now on.
+            rememberSkip(actor, why)
+            table.insert(ignore, actor)
+        else
+            -- One invisible part (a portal's name sign, a collision box) of an
+            -- actor whose other parts are real walls: step just past the hit
+            -- instead of ignoring the whole actor (that hid the portal's walls).
+            local okp, hp = pcall(function()
+                local v = outHit.ImpactPoint
+                return { X = v.X, Y = v.Y, Z = v.Z }
+            end)
+            if not okp or type(hp.X) ~= "number" then
+                rememberSkip(actor, why)
+                table.insert(ignore, actor)
+            else
+                local along = (hp.X - from.X) * ux + (hp.Y - from.Y) * uy + (hp.Z - from.Z) * uz + 5.0
+                remaining = remaining - along
+                if remaining <= 0 then return false end
+                from = { X = hp.X + ux * 5.0, Y = hp.Y + uy * 5.0, Z = hp.Z + uz * 5.0 }
+            end
+        end
     end
     return false -- only invisible things in the way
 end
